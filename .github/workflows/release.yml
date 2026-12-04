@@ -224,10 +224,12 @@ jobs:
       packages: write
       contents: read
     env:
-      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/meridian
       RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
 
     steps:
+      - name: Set lowercase image name
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/meridian" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.release_commit }}
@@ -277,10 +279,12 @@ jobs:
       packages: write
       contents: read
     env:
-      IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/meridian
       RELEASE_TAG: ${{ needs.verify.outputs.release_tag }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
+      - name: Set lowercase image name
+        run: echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/meridian" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.verify.outputs.release_commit }}
