@@ -21,7 +21,7 @@ const (
 	// databaseSchemaVersion is independent from the application and backup
 	// format versions. It is persisted in SQLite so restores can reject a
 	// database whose columns/state are newer than this binary understands.
-	databaseSchemaVersion                      = 65
+	databaseSchemaVersion                      = 66
 	watchHistorySourceBackfillSiteLimit        = 128
 	watchHistorySourceBackfillSourceLimit      = 4096
 	watchHistorySourceBackfillPerCategoryLimit = 256
@@ -310,6 +310,7 @@ func (d *DB) migrateOnce() error {
 		route_domain TEXT NOT NULL DEFAULT '',
 		listen_port INTEGER NOT NULL DEFAULT 0,
 		tls_enabled INTEGER NOT NULL DEFAULT 0,
+		tls_override INTEGER,
 		configured INTEGER NOT NULL DEFAULT 0,
 		acme_email TEXT NOT NULL DEFAULT '',
 		acme_dns_provider TEXT NOT NULL DEFAULT 'cloudflare',
@@ -1520,6 +1521,7 @@ func ensurePanelSettingsListenPortSchema(ctx context.Context, conn *sql.Conn) er
 		{"acme_dns_provider", "ALTER TABLE panel_settings ADD COLUMN acme_dns_provider TEXT NOT NULL DEFAULT 'cloudflare'"},
 		{"acme_token_ciphertext", "ALTER TABLE panel_settings ADD COLUMN acme_token_ciphertext TEXT NOT NULL DEFAULT ''"},
 		{"acme_staging", "ALTER TABLE panel_settings ADD COLUMN acme_staging INTEGER NOT NULL DEFAULT 0"},
+		{"tls_override", "ALTER TABLE panel_settings ADD COLUMN tls_override INTEGER"},
 		{"tls_disabled_reason", "ALTER TABLE panel_settings ADD COLUMN tls_disabled_reason TEXT NOT NULL DEFAULT ''"},
 	} {
 		var found int

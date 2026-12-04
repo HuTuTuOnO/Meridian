@@ -176,8 +176,10 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 
+	panelURL := a.panelAccessURL(r)
+
 	// Send initial data immediately
-	if err := a.sendSSEEvent(w, flusher); err != nil {
+	if err := a.sendSSEEvent(w, flusher, panelURL); err != nil {
 		log.Printf("send initial SSE event: %v", err)
 		return
 	}
@@ -187,7 +189,7 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := a.sendSSEEvent(w, flusher); err != nil {
+			if err := a.sendSSEEvent(w, flusher, panelURL); err != nil {
 				log.Printf("send SSE event: %v", err)
 				return
 			}
@@ -195,7 +197,7 @@ func (a *App) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (a *App) sendSSEEvent(w http.ResponseWriter, flusher http.Flusher) error {
+func (a *App) sendSSEEvent(w http.ResponseWriter, flusher http.Flusher, panelURL string) error {
 	// The process-wide sampler owns the SQLite-backed aggregation. Reuse its
 	// immutable snapshot for every SSE client so opening more dashboards does
 	// not multiply database work. Keep a fallback for startup and lightweight
@@ -209,7 +211,7 @@ func (a *App) sendSSEEvent(w http.ResponseWriter, flusher http.Flusher) error {
 		}
 	}
 	snap.PanelDomain = a.panelHost
-	snap.PanelAccessURL = a.panelAccessURL()
+	snap.PanelAccessURL = panelURL
 
 	data, err := json.Marshal(snap)
 	if err != nil {

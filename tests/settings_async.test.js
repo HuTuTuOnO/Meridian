@@ -307,3 +307,19 @@ for (const action of ['save', 'issue']) {
     assert.equal(h.field(buttonID).disabled, false);
   });
 }
+
+test('saving built-in HTTPS off keeps an HTTP origin with a managed certificate', async () => {
+  const h = settingsHarness('settings-tls');
+  h.tls.shared_tls_enabled = true;
+  await h.sandbox.renderTLSSettings();
+  assert.equal(h.field('p-panel-address-preview').textContent, 'https://panel.example.test:9090');
+  await h.edit('p-tls-override', 'off');
+  assert.equal(h.field('p-panel-address-preview').textContent, 'http://panel.example.test:9090');
+  h.API.savePanelSettings = async payload => {
+    assert.equal(payload.tls_override, false);
+    Object.assign(h.tls, payload);
+    return { ...h.tls };
+  };
+  await h.field('p-cert-save').onclick();
+  assert.equal(h.field('p-tls-override').value, 'off');
+});

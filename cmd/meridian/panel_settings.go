@@ -15,6 +15,7 @@ type PanelSettings struct {
 	RouteDomain         string `json:"route_domain"`
 	ListenPort          int    `json:"listen_port"`
 	TLSEnabled          bool   `json:"tls_enabled"`
+	TLSOverride         *bool  `json:"tls_override"`
 	Configured          bool   `json:"-"`
 	ACMEEmail           string `json:"-"`
 	ACMEDNSProvider     string `json:"-"`
@@ -23,7 +24,22 @@ type PanelSettings struct {
 	TLSDisabledReason   string `json:"-"`
 }
 
+func (s PanelSettings) listenerTLSEnabled() bool {
+	if s.expiredTLSFallback() {
+		return false
+	}
+	if s.TLSOverride != nil {
+		return *s.TLSOverride
+	}
+	return s.TLSEnabled
+}
+
+func (s PanelSettings) expiredTLSFallback() bool {
+	return s.TLSDisabledReason == panelTLSDisabledReasonExpiredFallback || s.TLSDisabledReason == panelTLSDisabledReasonListenerExpired
+}
+
 const (
+	panelTLSDisabledReasonListenerExpired = "listener_expired"
 	panelTLSDisabledReasonManual          = "manual"
 	panelTLSDisabledReasonExpiredFallback = "expired_fallback"
 )
@@ -86,7 +102,7 @@ func scanPanelSettings(scanner interface{ Scan(...any) error }) (PanelSettings, 
 	var tlsEnabled, configured, acmeStaging int
 	err := scanner.Scan(
 		&settings.PanelDomain, &settings.RouteDomain, &settings.ListenPort, &tlsEnabled, &configured,
-		&settings.ACMEEmail, &settings.ACMEDNSProvider, &settings.ACMETokenCiphertext, &acmeStaging, &settings.TLSDisabledReason,
+		&settings.ACMEEmail, &settings.ACMEDNSProvider, &settings.ACMETokenCiphertext, &acmeStaging, &settings.TLSDisabledReason, &settings.TLSOverride,
 	)
 	settings.TLSEnabled = tlsEnabled != 0
 	settings.Configured = configured != 0
@@ -100,7 +116,7 @@ func (d *DB) PanelSettings() (PanelSettings, error) {
 	}
 	return scanPanelSettings(d.db.QueryRow(`
 		SELECT panel_domain, route_domain, listen_port, tls_enabled, configured,
-			acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging, tls_disabled_reason
+			acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging, tls_disabled_reason, tls_override
 		FROM panel_settings WHERE id=?`, panelSettingsRowID))
 }
 
@@ -226,6 +242,16 @@ type panelHostMigration struct {
 }
 
 func (d *DB) SaveManagedPanelSettings(panelDomain, routeDomain string, listenPort int, tlsEnabled bool) (PanelSettings, int, error) {
+	candidate, err := normalizeManagedPanelSettings(panelDomain, routeDomain)
+	if err != nil {
+		return PanelSettings{}, 0, err
+	}
+	candidate.ListenPort = listenPort
+	return d.saveManagedPanelSettings(candidate, &tlsEnabled, false)
+}
+
+func (d *DB) saveManagedPanelSettings(candidate PanelSettings, sharedTLS *bool, updateOverride bool) (PanelSettings, int, error) {
+	listenPort := candidate.ListenPort
 	if err := validatePanelListenPort(listenPort); err != nil {
 		return PanelSettings{}, 0, err
 	}
@@ -240,12 +266,6 @@ func (d *DB) SaveManagedPanelSettings(panelDomain, routeDomain string, listenPor
 	if portConflicts > 0 {
 		return PanelSettings{}, 0, fmt.Errorf("面板端口 %d 与站点专用端口冲突，请更换端口或调整站点入口", listenPort)
 	}
-	candidate, err := normalizeManagedPanelSettings(panelDomain, routeDomain)
-	if err != nil {
-		return PanelSettings{}, 0, err
-	}
-	candidate.ListenPort = listenPort
-	candidate.TLSEnabled = tlsEnabled
 	tx, err := d.db.Begin()
 	if err != nil {
 		return PanelSettings{}, 0, err
@@ -254,7 +274,7 @@ func (d *DB) SaveManagedPanelSettings(panelDomain, routeDomain string, listenPor
 
 	current, err := scanPanelSettings(tx.QueryRow(`
 		SELECT panel_domain, route_domain, listen_port, tls_enabled, configured,
-			acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging, tls_disabled_reason
+			acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging, tls_disabled_reason, tls_override
 		FROM panel_settings WHERE id=?`, panelSettingsRowID))
 	if err != nil {
 		return PanelSettings{}, 0, err
@@ -321,14 +341,24 @@ func (d *DB) SaveManagedPanelSettings(panelDomain, routeDomain string, listenPor
 			return PanelSettings{}, 0, err
 		}
 	}
-	reason := ""
-	if !candidate.TLSEnabled {
-		reason = panelTLSDisabledReasonManual
+	candidate.TLSEnabled = current.TLSEnabled
+	reason := current.TLSDisabledReason
+	if sharedTLS != nil {
+		candidate.TLSEnabled = *sharedTLS
+		reason = ""
+		if !*sharedTLS {
+			reason = panelTLSDisabledReasonManual
+		}
+	}
+	if !updateOverride {
+		candidate.TLSOverride = current.TLSOverride
+	} else if candidate.TLSOverride != nil && *candidate.TLSOverride {
+		reason = ""
 	}
 	if _, err := tx.Exec(`
 		UPDATE panel_settings
-		SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, tls_disabled_reason=?, configured=1, updated_at=CURRENT_TIMESTAMP
-		WHERE id=?`, candidate.PanelDomain, candidate.RouteDomain, candidate.ListenPort, sqliteBool(candidate.TLSEnabled), reason, panelSettingsRowID); err != nil {
+		SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, tls_disabled_reason=?, tls_override=?, configured=1, updated_at=CURRENT_TIMESTAMP
+		WHERE id=?`, candidate.PanelDomain, candidate.RouteDomain, candidate.ListenPort, sqliteBool(candidate.TLSEnabled), reason, candidate.TLSOverride, panelSettingsRowID); err != nil {
 		return PanelSettings{}, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -373,6 +403,8 @@ func (d *DB) setPanelTLSExpiredFallback() error {
 	if d == nil || d.db == nil {
 		return errors.New("panel settings database is unavailable")
 	}
-	_, err := d.db.Exec(`UPDATE panel_settings SET tls_enabled=0, tls_disabled_reason=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, panelTLSDisabledReasonExpiredFallback, panelSettingsRowID)
+	_, err := d.db.Exec(`UPDATE panel_settings SET tls_enabled=0,
+		tls_disabled_reason=CASE WHEN tls_enabled=0 AND tls_override=1 THEN ? ELSE ? END,
+		updated_at=CURRENT_TIMESTAMP WHERE id=?`, panelTLSDisabledReasonListenerExpired, panelTLSDisabledReasonExpiredFallback, panelSettingsRowID)
 	return err
 }

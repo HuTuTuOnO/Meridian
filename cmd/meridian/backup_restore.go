@@ -124,6 +124,8 @@ type backupPanelSettings struct {
 	RouteDomain         string
 	ListenPort          int
 	TLSEnabled          int
+	TLSOverride         *bool
+	TLSDisabledReason   string
 	Configured          int
 	ACMEEmail           string
 	ACMEDNSProvider     string
@@ -876,7 +878,7 @@ func (a *App) buildBackupToFile(password string, includeTLS bool) (builtBackupFi
 			return builtBackupFile{}, err
 		}
 		var panelTLSRequired int
-		settingsErr := snapshotDB.QueryRow("SELECT tls_enabled FROM panel_settings WHERE id=1").Scan(&panelTLSRequired)
+		settingsErr := snapshotDB.QueryRow("SELECT tls_enabled OR (COALESCE(tls_override,0) AND tls_disabled_reason NOT IN ('expired_fallback','listener_expired')) FROM panel_settings WHERE id=1").Scan(&panelTLSRequired)
 		closeErr := snapshotDB.Close()
 		if settingsErr != nil || closeErr != nil {
 			return builtBackupFile{}, fmt.Errorf("read backup TLS requirements: %w", errors.Join(settingsErr, closeErr))
@@ -1863,9 +1865,9 @@ func readBackupPanelSettings(db *sql.DB) (*backupPanelSettings, error) {
 		return nil, err
 	}
 	var settings backupPanelSettings
-	err := db.QueryRow(`SELECT panel_domain, route_domain, listen_port, tls_enabled, configured,
+	err := db.QueryRow(`SELECT panel_domain, route_domain, listen_port, tls_enabled, tls_override, tls_disabled_reason, configured,
 		acme_email, acme_dns_provider, acme_token_ciphertext, acme_staging FROM panel_settings WHERE id=1`).Scan(
-		&settings.PanelDomain, &settings.RouteDomain, &settings.ListenPort, &settings.TLSEnabled, &settings.Configured,
+		&settings.PanelDomain, &settings.RouteDomain, &settings.ListenPort, &settings.TLSEnabled, &settings.TLSOverride, &settings.TLSDisabledReason, &settings.Configured,
 		&settings.ACMEEmail, &settings.ACMEDNSProvider, &settings.ACMETokenCiphertext, &settings.ACMEStaging,
 	)
 	if err != nil {
@@ -1883,6 +1885,8 @@ func ensureBackupPanelACMEColumns(db *sql.DB) error {
 		{"acme_dns_provider", "TEXT NOT NULL DEFAULT 'cloudflare'"},
 		{"acme_token_ciphertext", "TEXT NOT NULL DEFAULT ''"},
 		{"acme_staging", "INTEGER NOT NULL DEFAULT 0"},
+		{"tls_override", "INTEGER"},
+		{"tls_disabled_reason", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, column := range columns {
 		exists, err := backupSQLiteColumnExists(db, "panel_settings", column.name)
@@ -1911,9 +1915,9 @@ func preserveBackupPanelSettings(path string, settings *backupPanelSettings) err
 	if err := ensureBackupPanelACMEColumns(db); err != nil {
 		return err
 	}
-	_, err = db.Exec(`UPDATE panel_settings SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, configured=?,
+	_, err = db.Exec(`UPDATE panel_settings SET panel_domain=?, route_domain=?, listen_port=?, tls_enabled=?, tls_override=?, tls_disabled_reason=?, configured=?,
 		acme_email=?, acme_dns_provider=?, acme_token_ciphertext=?, acme_staging=?, updated_at=CURRENT_TIMESTAMP WHERE id=1`,
-		settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled, settings.Configured,
+		settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled, settings.TLSOverride, settings.TLSDisabledReason, settings.Configured,
 		settings.ACMEEmail, settings.ACMEDNSProvider, settings.ACMETokenCiphertext, settings.ACMEStaging)
 	return err
 }
@@ -1981,17 +1985,16 @@ func writeRestorePendingFromPaths(dbPath string, manifest backupManifest, entrie
 		return 0, fmt.Errorf("读取恢复后的面板设置: %w", err)
 	}
 	hostIngressAvailable := stagedPanelSettings.RouteDomain != "" && targetHostIngressWithoutTLS
-	if stagedPanelSettings.RouteDomain != "" && stagedPanelSettings.TLSEnabled == 1 {
-		if !manifestIncludesTLS(manifest) {
-			hostIngressAvailable = true
-		} else {
+	restored := PanelSettings{TLSEnabled: stagedPanelSettings.TLSEnabled == 1, TLSOverride: stagedPanelSettings.TLSOverride, TLSDisabledReason: stagedPanelSettings.TLSDisabledReason}
+	if stagedPanelSettings.RouteDomain != "" && (restored.TLSEnabled || restored.listenerTLSEnabled()) {
+		if manifestIncludesTLS(manifest) {
 			_, hasCertificate := entries[backupTLSCertificate]
 			_, hasPrivateKey := entries[backupTLSPrivateKey]
 			if !hasCertificate || !hasPrivateKey {
 				return 0, errors.New("备份启用了 TLS，但缺少证书或私钥")
 			}
-			hostIngressAvailable = true
 		}
+		hostIngressAvailable = hostIngressAvailable || restored.listenerTLSEnabled()
 	}
 	resetIngressCount, err := reconcileRestoredSiteIngress(databasePath, hostIngressAvailable)
 	if err != nil {

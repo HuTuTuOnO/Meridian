@@ -186,7 +186,7 @@ func TestSSEImmediatelyPublishesBackfilledRealtimeBuckets(t *testing.T) {
 		time.Sleep(2 * time.Millisecond)
 		fixture.app.pm.captureDashboardRealtimeSample()
 		response := httptest.NewRecorder()
-		if err := fixture.app.sendSSEEvent(response, response); err != nil {
+		if err := fixture.app.sendSSEEvent(response, response, ""); err != nil {
 			t.Fatal(err)
 		}
 		var event realtimeEvent

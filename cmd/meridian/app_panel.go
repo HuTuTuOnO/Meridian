@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"log"
 	"net"
@@ -20,7 +22,7 @@ func (a *App) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap.PanelDomain = a.panelHost
-	snap.PanelAccessURL = a.panelAccessURL()
+	snap.PanelAccessURL = a.panelAccessURL(r)
 	w.Header().Set("Server-Timing", "dashboard;dur="+formatTimingDuration(time.Since(started)))
 	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
 		logDashboardSlow("/api/dashboard", elapsed)
@@ -28,19 +30,34 @@ func (a *App) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	a.jsonOK(w, snap)
 }
 
-func (a *App) panelAccessURL() string {
-	if a == nil || a.panelHost == "" {
+func (a *App) panelAccessURL(r *http.Request) string {
+	return a.panelURL(r, a.panelHost, a.panelListenPort, a.panelTLSEnabled)
+}
+
+func (a *App) panelURL(r *http.Request, host string, port int, tlsEnabled bool) string {
+	if host == "" {
 		return ""
+	}
+	// A trusted HTTPS proxy owns the public port even when the backend restarts.
+	if r != nil && isTrustedProxy(remoteAddressIP(r.RemoteAddr), a.trustedProxies) {
+		proto, ok := singleForwardedHeaderValue(r.Header, "X-Forwarded-Proto")
+		if ok && strings.EqualFold(proto, "https") && requestPublicHost(r.Host) == a.panelHost && a.panelHost != "" {
+			if _, publicPort, err := net.SplitHostPort(r.Host); err == nil {
+				if n, err := strconv.Atoi(publicPort); err == nil && n > 0 && n <= 65535 && n != 443 {
+					host = net.JoinHostPort(host, strconv.Itoa(n))
+				}
+			}
+			return "https://" + host
+		}
 	}
 	scheme := "http"
 	defaultPort := 80
-	if a.panelTLSEnabled {
+	if tlsEnabled {
 		scheme = "https"
 		defaultPort = 443
 	}
-	host := a.panelHost
-	if a.panelListenPort != defaultPort {
-		host = net.JoinHostPort(host, strconv.Itoa(a.panelListenPort))
+	if port != defaultPort {
+		host = net.JoinHostPort(host, strconv.Itoa(port))
 	}
 	return scheme + "://" + host
 }
@@ -56,9 +73,10 @@ func (a *App) handleIngressCapabilities(w http.ResponseWriter, r *http.Request) 
 		"app_version":                appVersion,
 		"host_only_available":        hostOnlyIngressAvailable(a.panelBindLoopback, a.panelTLSEnabled, a.panelExternalProxyEnabled, a.trustedProxies),
 		"path_ingress_available":     true,
-		"panel_access_url":           a.panelAccessURL(),
+		"panel_access_url":           a.panelAccessURL(r),
 		"route_domain":               a.routeDomain,
 		"domain_prefix_available":    a.routeDomain != "",
+		"site_tls_enabled":           a.pm.siteTLSConfigSnapshot() != nil,
 		"panel_tls_enabled":          a.panelTLSEnabled,
 		"panel_bind_loopback":        a.panelBindLoopback,
 		"trusted_proxy_configured":   a.panelExternalProxyEnabled && len(a.trustedProxies) > 0,
@@ -89,10 +107,11 @@ func (a *App) handlePanelCertificate(w http.ResponseWriter, r *http.Request) {
 }
 
 type panelSettingsRequest struct {
-	PanelDomain    string `json:"panel_domain"`
-	PanelPrefix    string `json:"panel_prefix"`
-	WildcardDomain string `json:"wildcard_domain"`
-	ListenPort     int    `json:"listen_port"`
+	TLSOverride    json.RawMessage `json:"tls_override"`
+	PanelDomain    string          `json:"panel_domain"`
+	PanelPrefix    string          `json:"panel_prefix"`
+	WildcardDomain string          `json:"wildcard_domain"`
+	ListenPort     int             `json:"listen_port"`
 }
 
 func (a *App) handlePanelSettings(w http.ResponseWriter, r *http.Request) {
@@ -120,12 +139,20 @@ func (a *App) handlePanelSettings(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	current, err := a.db.PanelSettings()
-	if err != nil {
-		a.jsonErr(w, http.StatusInternalServerError, "failed to read panel settings")
-		return
+	managed.ListenPort = req.ListenPort
+	if req.TLSOverride != nil {
+		if err := json.Unmarshal(req.TLSOverride, &managed.TLSOverride); err != nil {
+			a.jsonErr(w, http.StatusBadRequest, "invalid tls_override")
+			return
+		}
+		if managed.TLSOverride != nil && *managed.TLSOverride {
+			if err := a.validatePanelListenerCertificate(managed); err != nil {
+				a.jsonErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 	}
-	settings, migrated, err := a.db.SaveManagedPanelSettings(managed.PanelDomain, managed.RouteDomain, req.ListenPort, current.TLSEnabled)
+	settings, migrated, err := a.db.saveManagedPanelSettings(managed, nil, req.TLSOverride != nil)
 	if err != nil {
 		a.jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -135,8 +162,30 @@ func (a *App) handlePanelSettings(w http.ResponseWriter, r *http.Request) {
 	a.jsonOK(w, status)
 }
 
+func (a *App) validatePanelListenerCertificate(settings PanelSettings) error {
+	status := a.panelCertificates.status(settings, a.panelHost, a.routeDomain, a.panelListenPort, a.panelTLSEnabled)
+	if !status.CertificateMatchesConfiguredDomain || !status.CertificateValid {
+		return errors.New("请先申请与当前配置匹配的有效 TLS 证书")
+	}
+	return a.validatePanelKeyPair()
+}
+
+func (a *App) validatePanelKeyPair() error {
+	if a.panelCertificates == nil {
+		return errors.New("面板 TLS 证书不可用")
+	}
+	certFile, keyFile := a.panelCertificates.panelPairPaths()
+	if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+		return errors.New("无法加载面板 TLS 证书和私钥")
+	}
+	return nil
+}
+
 func (a *App) panelCertificateStatus(settings PanelSettings) panelCertificateStatus {
 	status := a.panelCertificates.status(settings, a.panelHost, a.routeDomain, a.panelListenPort, a.panelTLSEnabled)
+	if a.pm != nil && settings.TLSEnabled != (a.pm.siteTLSConfigSnapshot() != nil) {
+		status.RestartRequired = true
+	}
 	status.ACMEEmail = settings.ACMEEmail
 	status.ACMEDNSProvider = settings.ACMEDNSProvider
 	status.ACMEStaging = settings.ACMEStaging
@@ -307,26 +356,23 @@ func (a *App) handleSystemRestart(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusInternalServerError, "failed to read panel settings")
 		return
 	}
-	status := a.panelCertificateStatus(settings)
 	if settings.PanelDomain == "" || settings.ListenPort == 0 {
 		a.jsonErr(w, http.StatusConflict, "请先保存面板域名和监听端口")
 		return
 	}
-	if settings.TLSEnabled && (!status.Configured || !status.CertificateMatchesConfiguredDomain || !status.CertificateValid) {
-		a.jsonErr(w, http.StatusConflict, "面板证书与当前配置的面板域名不匹配，请先申请匹配的 TLS 证书")
+	switch {
+	case settings.listenerTLSEnabled():
+		err = a.validatePanelListenerCertificate(settings)
+	case settings.TLSEnabled:
+		err = a.validatePanelKeyPair()
+	}
+	if err != nil {
+		a.jsonErr(w, http.StatusConflict, err.Error())
 		return
-	}
-	host := settings.PanelDomain
-	if settings.ListenPort != 443 {
-		host = net.JoinHostPort(host, strconv.Itoa(settings.ListenPort))
-	}
-	scheme := "http"
-	if settings.TLSEnabled {
-		scheme = "https"
 	}
 	a.jsonOK(w, map[string]interface{}{
 		"restarting":   true,
-		"redirect_url": scheme + "://" + host,
+		"redirect_url": a.panelURL(r, settings.PanelDomain, settings.ListenPort, settings.listenerTLSEnabled()),
 	})
 	if flusher, ok := w.(http.Flusher); ok {
 		flusher.Flush()

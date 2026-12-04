@@ -652,7 +652,8 @@ async function renderTLSSettings() {
         <label class="settings-field"><span>面板访问域名</span><div><input type="text" class="form-input" id="p-panel-domain" maxlength="255" value="${esc(status.panel_domain || '')}" placeholder="panel.example.com" autocomplete="off" autocapitalize="none" spellcheck="false"></div><small>填写面板完整域名。</small></label>
         <label class="settings-field"><span>节点泛域名</span><div><input type="text" class="form-input" id="p-wildcard-domain" maxlength="255" value="${esc(status.wildcard_domain || (status.route_domain ? `*.${status.route_domain}` : ''))}" placeholder="*.example.com" autocomplete="off" autocapitalize="none" spellcheck="false"></div><small>证书覆盖节点泛域名及面板精确域名。</small></label>
         <label class="settings-field"><span>面板监听端口</span><div><input type="number" class="form-input" id="p-panel-listen-port" min="1" max="65535" step="1" value="${esc(String(status.listen_port || status.active_listen_port || 9090))}"></div><small>修改后需重启；Docker host 网络与防火墙须放行端口。</small></label>
-        <div class="settings-field"><span>启用后的面板地址</span><div class="tls-address-preview console-mono" id="p-panel-address-preview">${esc(panelHTTPSPreview(status.panel_domain || ''))}</div></div>
+        <label class="settings-field"><span>内置 HTTPS</span><div><select class="form-select" id="p-tls-override"><option value="">自动（跟随证书设置）</option><option value="off" ${status.tls_override === false ? 'selected' : ''}>关闭</option><option value="on" ${status.tls_override === true ? 'selected' : ''}>开启</option></select></div><small>由 Nginx 提供 HTTPS 时选「关闭」，保存并重启后使用 HTTP 回源。</small></label>
+        <div class="settings-field"><span>面板监听地址</span><div class="tls-address-preview console-mono" id="p-panel-address-preview">—</div></div>
       </div><div class="settings-save-bar"><button class="console-button" type="button" id="p-cert-save">保存设置</button></div></section>
       <section class="console-panel settings-panel"><header><h2>申请证书</h2><span>${status.acme_staging ? 'ACME 测试环境' : 'Cloudflare DNS-01'}</span></header><div class="settings-grid">
         <label class="settings-field"><span>ACME 邮箱</span><div><input type="email" class="form-input" id="p-acme-email" autocomplete="email" maxlength="254" value="${esc(status.acme_email || '')}" placeholder="admin@example.com"></div></label>
@@ -660,7 +661,7 @@ async function renderTLSSettings() {
         <label class="settings-field settings-field-wide"><span>DNS API Token</span><div><input type="text" class="form-input mono" id="p-acme-token" autocomplete="off" maxlength="512" value="${esc(status.dns_api_token || '')}" placeholder="Cloudflare DNS API Token"></div><small>登录管理员可查看 Token；服务器加密保存并用于自动续签。</small></label>
       </div><details class="settings-disclosure"><summary><strong>测试环境与证书说明</strong><span>正式证书不会在测试中被替换</span></summary><div class="settings-disclosure-body"><label class="settings-check"><input type="checkbox" id="p-acme-staging" ${status.acme_staging ? 'checked' : ''}><span>ACME 测试环境</span></label><p class="settings-panel-help">测试环境只验证 ACME 和 DNS-01，不会替换当前正式证书，也不会启用自动续签。申请前请将节点泛域名解析到本机。</p></div></details>
       <div class="settings-save-bar tls-settings-actions">
-        ${status.restart_required && ((status.configured && (status.certificate_matches_configured_domain ?? status.certificate_current) && status.certificate_valid) || (!status.configured && status.listen_port !== status.active_listen_port)) ? `<button class="console-button is-danger" type="button" id="p-cert-restart">${status.configured ? '启用 HTTPS 并重启' : '重启应用'}</button>` : ''}
+        ${status.restart_required ? `<button class="console-button is-danger" type="button" id="p-cert-restart">重启应用</button>` : ''}
         <button class="console-button is-primary" type="button" id="p-cert-issue" ${status.available === false || status.issuing || !status.settings_configured ? 'disabled' : ''}>申请证书</button>
       </div></section>`);    bindGlobalSettingsNav(page);
     let formRevision = 0;
@@ -668,13 +669,17 @@ async function renderTLSSettings() {
     const refreshPreview = () => {
       const domain = get('panel-domain').value.trim().replace(/^\*\./, '');
       const port = Number(get('panel-listen-port').value) || 9090;
-      get('panel-address-preview').textContent = domain ? `https://${domain}${port === 443 ? '' : `:${port}`}` : '—';
+      const mode = get('tls-override').value;
+      const https = mode ? mode === 'on' : status.shared_tls_enabled;
+      const scheme = https ? 'https' : 'http';
+      get('panel-address-preview').textContent = domain ? `${scheme}://${domain}${port === (https ? 443 : 80) ? '' : `:${port}`}` : '—';
     };
-    ['panel-domain', 'wildcard-domain', 'panel-listen-port', 'acme-email', 'acme-token', 'acme-staging'].forEach(id => {
+    refreshPreview();
+    ['tls-override', 'panel-domain', 'wildcard-domain', 'panel-listen-port', 'acme-email', 'acme-token', 'acme-staging'].forEach(id => {
       const field = get(id);
       field.addEventListener('input', () => { formRevision++; });
       field.addEventListener('change', () => { formRevision++; });
-      if (['panel-domain', 'wildcard-domain', 'panel-listen-port'].includes(id)) field.addEventListener('input', refreshPreview);
+      if (['tls-override', 'panel-domain', 'wildcard-domain', 'panel-listen-port'].includes(id)) field.addEventListener('input', refreshPreview);
     });
     const restartButton = get('cert-restart');
     if (restartButton) restartButton.onclick = async () => {
@@ -683,11 +688,11 @@ async function renderTLSSettings() {
       restartButton.textContent = '正在重启…';
       try {
         const result = await API.restartSystem();
-        Toast.success('重启请求已发送，正在等待 HTTPS 服务恢复');
+        Toast.success('重启请求已发送，正在等待服务恢复');
         await waitForPanelRestart(result.redirect_url);
       } catch (error) {
         restartButton.disabled = false;
-        restartButton.textContent = status.configured ? '启用 HTTPS 并重启' : '重启应用';
+        restartButton.textContent = '重启应用';
         Toast.error(error.message);
       }
     };
@@ -695,6 +700,7 @@ async function renderTLSSettings() {
       panel_domain: get('panel-domain').value.trim(),
       wildcard_domain: get('wildcard-domain').value.trim(),
       listen_port: Number(get('panel-listen-port').value),
+      tls_override: get('tls-override').value ? get('tls-override').value === 'on' : null,
     });
     get('cert-save').onclick = async () => {
       const button = get('cert-save');
@@ -712,7 +718,7 @@ async function renderTLSSettings() {
         status = savedStatus && typeof savedStatus === 'object' && savedStatus.panel_domain
           && savedStatus.wildcard_domain && Number.isInteger(savedStatus.listen_port)
           ? savedStatus : { ...status, ...payload };
-        Toast.success('面板设置已保存；证书会覆盖面板域名和节点站点泛域名');
+        Toast.success('面板设置已保存');
         if (formRevision === submittedRevision) await renderTLSSettings();
       } catch (error) {
         if (generation !== tlsSettingsRenderGeneration || Router.current !== 'settings-tls') return;
@@ -730,7 +736,7 @@ async function renderTLSSettings() {
       const settingsPayloadValue = settingsPayload();
       const savedWildcard = String(status.wildcard_domain || '').toLowerCase().replace(/^\*\./, '');
       const formWildcard = settingsPayloadValue.wildcard_domain.toLowerCase().replace(/^\*\./, '');
-      if (settingsPayloadValue.panel_domain.toLowerCase().replace(/\.$/, '') !== String(status.panel_domain || '').toLowerCase().replace(/\.$/, '') || formWildcard !== savedWildcard || settingsPayloadValue.listen_port !== Number(status.listen_port)) {
+      if (settingsPayloadValue.panel_domain.toLowerCase().replace(/\.$/, '') !== String(status.panel_domain || '').toLowerCase().replace(/\.$/, '') || formWildcard !== savedWildcard || settingsPayloadValue.listen_port !== Number(status.listen_port) || settingsPayloadValue.tls_override !== (status.tls_override ?? null)) {
         Toast.error('请先点击“保存设置”，再申请证书');
         return;
       }

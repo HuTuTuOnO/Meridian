@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -175,5 +179,70 @@ func TestSaveManagedPanelSettingsPreservesACMECredentials(t *testing.T) {
 	}
 	if settings.ACMEEmail != "admin@example.com" || settings.ACMEDNSProvider != "cloudflare" || settings.ACMETokenCiphertext != "v1:ciphertext" || !settings.ACMEStaging {
 		t.Fatalf("ACME credentials changed while saving panel settings: %+v", settings)
+	}
+}
+
+func TestPanelTLSOverrideAcrossMigrationAndRestart(t *testing.T) {
+	app := newTestApp(t)
+	const host = "panel.example.com"
+	const domain = "example.com"
+	if _, err := app.db.BootstrapPanelSettings(host, domain, true, 9090); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.db.db.Exec("ALTER TABLE panel_settings DROP COLUMN tls_override; PRAGMA user_version = 65"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := app.db.PanelSettings()
+	if err != nil || settings.TLSOverride != nil || !settings.listenerTLSEnabled() {
+		t.Fatalf("migrated settings = %+v, err = %v", settings, err)
+	}
+	app.panelHost, app.routeDomain, app.panelListenPort, app.panelTLSEnabled = host, domain, 9090, true
+	save := func(override string, want int) {
+		t.Helper()
+		body := strings.NewReader(`{"panel_domain":"panel.example.com","wildcard_domain":"*.example.com","listen_port":9090` + override + "}")
+		response := httptest.NewRecorder()
+		app.handlePanelSettings(response, httptest.NewRequest(http.MethodPost, "/api/panel-settings", body))
+		if response.Code != want {
+			t.Fatalf("save %q: %d %s", override, response.Code, response.Body.String())
+		}
+	}
+	save(`,"tls_override":false`, http.StatusOK)
+	save("", http.StatusOK)                             // Pre-upgrade clients omit the field.
+	save(`,"tls_override":true`, http.StatusBadRequest) // No matching key pair installed.
+	if _, _, err := app.db.SaveManagedPanelSettings(host, domain, 9090, true); err != nil {
+		t.Fatal(err)
+	}
+	settings, err = app.db.BootstrapPanelSettings(host, domain, true, 9090)
+	if err != nil || settings.listenerTLSEnabled() || !settings.TLSEnabled {
+		t.Fatalf("settings after certificate issuance and bootstrap = %+v, err = %v", settings, err)
+	}
+	installReviewCertificate(t, app) // Dedicated-port listeners still need their key pair.
+	app.trustedProxies, err = parseTrustedProxyCIDRs("127.0.0.1/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ peer, proto, want string }{
+		{"127.0.0.1:9000", "https", "https://panel.example.com:8443"},
+		{"192.0.2.1:9000", "https", "http://panel.example.com:9090"},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "http://panel.example.com:8443/api/system/restart", nil)
+		r.Header.Set("X-Forwarded-Proto", tc.proto)
+		r.RemoteAddr = tc.peer
+		response := httptest.NewRecorder()
+		app.handleSystemRestart(response, r)
+		var result struct {
+			RedirectURL string `json:"redirect_url"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || result.RedirectURL != tc.want {
+			t.Fatalf("restart from %s: %d %s", tc.peer, response.Code, response.Body.String())
+		}
+	}
+	save(`,"tls_override":null`, http.StatusOK)
+	settings, err = app.db.PanelSettings()
+	if err != nil || settings.TLSOverride != nil || !settings.listenerTLSEnabled() {
+		t.Fatalf("restored automatic mode = %+v, err = %v", settings, err)
 	}
 }

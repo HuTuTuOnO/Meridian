@@ -4922,7 +4922,7 @@ func TestTrafficReadsDoNotWriteDatabase(t *testing.T) {
 
 	// SSE event frame.
 	rr = httptest.NewRecorder()
-	if err := app.sendSSEEvent(rr, rr); err != nil {
+	if err := app.sendSSEEvent(rr, rr, ""); err != nil {
 		t.Fatalf("sendSSEEvent against a read-only DB: %v", err)
 	}
 	if !strings.HasPrefix(rr.Body.String(), "data: ") || !strings.Contains(rr.Body.String(), "\"total_traffic\":40") {

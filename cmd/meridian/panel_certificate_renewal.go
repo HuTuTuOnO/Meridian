@@ -236,7 +236,7 @@ func disableExpiredPanelTLSIfNeeded(db *DB, manager *panelCertificateManager) (b
 	if !settings.Configured || settings.PanelDomain == "" || settings.RouteDomain == "" {
 		return false, nil
 	}
-	if !settings.TLSEnabled {
+	if !settings.TLSEnabled && !settings.listenerTLSEnabled() {
 		return false, nil
 	}
 	status := manager.status(settings, settings.PanelDomain, settings.RouteDomain, settings.ListenPort, settings.TLSEnabled)
@@ -261,7 +261,7 @@ func renewPanelCertificateIfDue(ctx context.Context, db *DB, manager *panelCerti
 	if !settings.Configured || settings.PanelDomain == "" || settings.RouteDomain == "" {
 		return false, nil
 	}
-	if !settings.TLSEnabled && settings.TLSDisabledReason != panelTLSDisabledReasonExpiredFallback {
+	if !settings.TLSEnabled && !settings.listenerTLSEnabled() && !settings.expiredTLSFallback() {
 		return false, nil
 	}
 	if jwtSecretEphemeral || strings.TrimSpace(settings.ACMEEmail) == "" || strings.TrimSpace(settings.ACMETokenCiphertext) == "" {
@@ -300,9 +300,9 @@ func renewPanelCertificateIfDue(ctx context.Context, db *DB, manager *panelCerti
 		_ = manager.restoreInstalledFiles(backup)
 		return false, err
 	}
-	recovered := !settings.TLSEnabled && settings.TLSDisabledReason == panelTLSDisabledReasonExpiredFallback
+	recovered := !settings.TLSEnabled && settings.expiredTLSFallback()
 	if recovered {
-		if err := db.SetPanelTLSEnabled(true); err != nil {
+		if err := db.SetPanelTLSEnabled(settings.TLSDisabledReason == panelTLSDisabledReasonExpiredFallback); err != nil {
 			_ = manager.restoreInstalledFiles(backup)
 			return false, fmt.Errorf("re-enable panel TLS after renewal: %w", err)
 		}

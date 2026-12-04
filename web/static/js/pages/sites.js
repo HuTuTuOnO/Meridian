@@ -746,6 +746,8 @@ function normalizeSiteCapabilities(value) {
 	Object.defineProperties(normalized, {
 		domain_prefix_available: { value: capabilities.domain_prefix_available === undefined ? undefined : capabilities.domain_prefix_available === true, enumerable: false },
 		route_domain: { value: String(capabilities.route_domain || '').trim().toLowerCase(), enumerable: false },
+		trusted_proxy_configured: { value: capabilities.trusted_proxy_configured === true, enumerable: false },
+		site_tls_enabled: { value: capabilities.site_tls_enabled ?? capabilities.panel_tls_enabled, enumerable: false },
 		panel_tls_enabled: { value: capabilities.panel_tls_enabled === undefined ? undefined : capabilities.panel_tls_enabled === true, enumerable: false },
 		path_ingress_available: { value: capabilities.path_ingress_available !== false, enumerable: false },
 		panel_access_url: { value: String(capabilities.panel_access_url || '').replace(/\/$/, ''), enumerable: false },
@@ -804,7 +806,7 @@ function ingressFormState(mode) {
 				? '路径入口复用面板域名和端口，例如 https://panel.example.com/emby/。客户端服务器地址需要包含该路径。'
 			: normalized === 'both'
 				? '兼容模式会同时开放独立端口和共享域名，建议迁移到单一入口。'
-				: '域名前缀通过面板端口转发，不会绑定站点端口，例如 https://123.example.com:9090。请先在 TLS 页配置面板域名、泛域名并申请证书，完成后再启用。',
+				: '域名前缀通过面板端口转发，不会绑定站点端口，例如 https://123.example.com:9090。请在 TLS 页配置证书，或由外部反代为站点域名提供 HTTPS。',
 	};
 }
 
@@ -828,7 +830,7 @@ function defaultIngressMode(capabilities) {
 	if (!capabilities) return 'host';
 	if (capabilities.host_only_available === false) return 'port';
 	if (capabilities.domain_prefix_available !== true) return 'port';
-	if (capabilities.panel_tls_enabled !== true) return 'port';
+	if (capabilities.panel_tls_enabled !== true && !capabilities.trusted_proxy_configured) return 'port';
 	return 'host';
 }
 
@@ -844,8 +846,8 @@ function siteAccessAddress(site, capabilities) {
 	if (mode === 'port') {
 		// A reverse proxy's HTTPS does not enable TLS on dedicated listeners.
 		// Older backends omit this capability, so retain their browser fallback.
-		const listenerProtocol = capabilities && typeof capabilities.panel_tls_enabled === 'boolean'
-			? capabilities.panel_tls_enabled ? 'https' : 'http'
+		const listenerProtocol = capabilities && typeof capabilities.site_tls_enabled === 'boolean'
+			? capabilities.site_tls_enabled ? 'https' : 'http'
 			: browserProtocol;
 		return `${listenerProtocol}://${addressHost}:${Number(site.listen_port) || ''}`;
 	}
@@ -1098,7 +1100,7 @@ function renderPanelCertificateStatus(status) {
 	  <div class="diag-row"><span class="diag-key">自动续签</span><span class="diag-val ${status.auto_renew_enabled ? 'good' : 'warn'}">${status.acme_staging ? '测试环境不会自动续签' : (status.auto_renew_enabled ? '已启用（到期前 30 天）' : '待配置邮箱和 Token')}</span></div>
 	  <div class="diag-row"><span class="diag-key">当前监听端口</span><span class="diag-val">${esc(String(status.active_listen_port || '—'))}</span></div>
 	  <div class="diag-row"><span class="diag-key">设置监听端口</span><span class="diag-val ${status.listen_port !== status.active_listen_port ? 'warn' : ''}">${esc(String(status.listen_port || '—'))}</span></div>
-	  <div class="diag-row"><span class="diag-key">面板 HTTPS</span><span class="diag-val ${status.restart_required ? 'warn' : 'good'}">${status.restart_required ? '等待重启应用' : '已启用'}</span></div>
+	  <div class="diag-row"><span class="diag-key">面板 HTTPS</span><span class="diag-val ${status.restart_required ? 'warn' : 'good'}">${status.restart_required ? '等待重启应用' : (status.tls_enabled ? '已启用' : '已关闭')}</span></div>
 	`;
 }
 
@@ -1122,7 +1124,7 @@ async function waitForPanelRestart(redirectURL) {
 			await new Promise(resolve => setTimeout(resolve, 1500));
 		}
 	}
-	Toast.error('服务重启超时，请稍后手动打开新的 HTTPS 地址');
+	Toast.error('服务重启超时，请稍后手动打开面板地址');
 }
 
 async function showPanelCertificateModal() {
@@ -1177,7 +1179,7 @@ async function showPanelCertificateModal() {
 	`;
 	document.getElementById('modal-footer').innerHTML = `
 	  <button class="btn-modal" id="m-cert-cancel">关闭</button>
-	  ${status.restart_required && ((status.configured && (status.certificate_matches_configured_domain ?? status.certificate_current) && status.certificate_valid) || (!status.configured && status.listen_port !== status.active_listen_port)) ? `<button class="btn-modal primary" id="m-cert-restart">${status.configured ? '启用 HTTPS 并重启' : '重启应用'}</button>` : ''}
+	  ${status.restart_required ? `<button class="btn-modal primary" id="m-cert-restart">重启应用</button>` : ''}
 	  <button class="btn-modal" id="m-cert-save">保存设置</button>
 	  <button class="btn-modal primary" id="m-cert-issue" ${status.available === false || status.issuing || !status.settings_configured ? 'disabled' : ''}>申请证书</button>
 	`;
@@ -1197,11 +1199,11 @@ async function showPanelCertificateModal() {
 		restartButton.textContent = '正在重启…';
 		try {
 			const result = await API.restartSystem();
-			Toast.success('重启请求已发送，正在等待 HTTPS 服务恢复');
+			Toast.success('重启请求已发送，正在等待服务恢复');
 			await waitForPanelRestart(result.redirect_url);
 		} catch (error) {
 			restartButton.disabled = false;
-			restartButton.textContent = '启用 HTTPS 并重启';
+			restartButton.textContent = '重启应用';
 			Toast.error(error.message);
 		}
 	};
@@ -1707,7 +1709,7 @@ async function showSiteModal(site) {
 	const hostOnlyAvailable = siteCapabilities.host_only_available;
 	const upstreamHeadersAvailable = siteCapabilities.upstream_headers_available;
 	const domainPrefixAvailable = siteCapabilities.domain_prefix_available === true;
-	const panelTLSReady = siteCapabilities.panel_tls_enabled === true;
+	const panelTLSReady = siteCapabilities.panel_tls_enabled === true || siteCapabilities.trusted_proxy_configured;
 	const canUseHostIngress = hostOnlyAvailable && domainPrefixAvailable && (panelTLSReady || (isEdit && String(site.public_host || '').trim() !== ''));
 	const splitTargetAddress = value => {
 		const raw = String(value || '').trim();
@@ -1746,7 +1748,7 @@ async function showSiteModal(site) {
 		: !domainPrefixAvailable
 			? '域名前缀通过面板端口转发，不会绑定站点端口，例如 https://123.example.com:9090。请配置 PANEL_ROUTE_DOMAIN。'
 			: !panelTLSReady
-				? '请先在 TLS 页配置面板域名、泛域名并申请证书，完成后才能启用域名前缀。'
+				? '请先在 TLS 页配置证书，或配置承载站点域名的外部反代（PANEL_EXTERNAL_PROXY_ENABLED）。'
 				: '';
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = `

@@ -58,7 +58,6 @@ func (a *App) dashboardBootstrap() (*dashboardBootstrapResponse, error) {
 		return nil, err
 	}
 	snapshot.PanelDomain = a.panelHost
-	snapshot.PanelAccessURL = a.panelAccessURL()
 	cacheSizes := map[int64]int64{}
 	if sizes, _, cacheErr := a.pm.AssetCacheSizes(); cacheErr != nil {
 		// Cache statistics are supplementary dashboard data. A transient
@@ -115,6 +114,7 @@ func (a *App) handleDashboardBootstrap(w http.ResponseWriter, r *http.Request) {
 		a.jsonErr(w, http.StatusInternalServerError, "dashboard bootstrap unavailable")
 		return
 	}
+	response.Snapshot.PanelAccessURL = a.panelAccessURL(r)
 	w.Header().Set("Server-Timing", "dashboard;dur="+formatTimingDuration(time.Since(started)))
 	a.jsonOK(w, response)
 }

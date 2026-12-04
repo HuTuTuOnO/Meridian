@@ -162,7 +162,8 @@ func main() {
 			log.Fatalf("reload panel settings after HTTPS fallback: %v", err)
 		}
 	}
-	panelTLSConfig, panelTLSEnabled, err := panelCertificates.tlsConfig(panelSettings.TLSEnabled)
+	panelTLSEnabled := panelSettings.listenerTLSEnabled()
+	panelTLSConfig, _, err := panelCertificates.tlsConfig(panelTLSEnabled || panelSettings.TLSEnabled)
 	if err != nil {
 		log.Fatalf("invalid panel TLS configuration: %v", err)
 	}
@@ -189,7 +190,7 @@ func main() {
 		log.Fatalf("invalid client IP region configuration: %v", err)
 	}
 	pm := NewProxyManager(db, upstreamHeaderKey)
-	if panelTLSEnabled {
+	if panelSettings.TLSEnabled {
 		pm.SetSiteTLSConfig(panelTLSConfig)
 	}
 	assetCacheDir := strings.TrimSpace(os.Getenv("ASSET_CACHE_DIR"))

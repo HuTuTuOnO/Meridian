@@ -52,6 +52,8 @@ var certificatePairFilesMu sync.RWMutex
 
 type panelCertificateStatus struct {
 	Available                          bool   `json:"available"`
+	SharedTLSEnabled                   bool   `json:"shared_tls_enabled"`
+	TLSOverride                        *bool  `json:"tls_override"`
 	TLSEnabled                         bool   `json:"tls_enabled"`
 	PanelDomain                        string `json:"panel_domain"`
 	PanelPrefix                        string `json:"panel_prefix"`
@@ -931,6 +933,8 @@ func (m *panelCertificateManager) attachDB(db *DB) {
 func (m *panelCertificateManager) status(settings PanelSettings, activePanelDomain, activeRouteDomain string, activeListenPort int, tlsEnabled bool) panelCertificateStatus {
 	status := panelCertificateStatus{
 		Available:          m != nil && m.certFile != "" && m.keyFile != "",
+		SharedTLSEnabled:   settings.TLSEnabled,
+		TLSOverride:        settings.TLSOverride,
 		TLSEnabled:         tlsEnabled,
 		PanelDomain:        settings.PanelDomain,
 		PanelPrefix:        panelPrefixForSettings(settings),
@@ -938,7 +942,7 @@ func (m *panelCertificateManager) status(settings PanelSettings, activePanelDoma
 		WildcardDomain:     wildcardDomainForSettings(settings),
 		ListenPort:         settings.ListenPort,
 		ActiveListenPort:   activeListenPort,
-		RestartRequired:    settings.TLSEnabled != tlsEnabled || settings.PanelDomain != activePanelDomain || settings.RouteDomain != activeRouteDomain || settings.ListenPort != activeListenPort,
+		RestartRequired:    settings.listenerTLSEnabled() != tlsEnabled || settings.PanelDomain != activePanelDomain || settings.RouteDomain != activeRouteDomain || settings.ListenPort != activeListenPort,
 		SettingsConfigured: settings.Configured && settings.PanelDomain != "" && settings.RouteDomain != "" && settings.ListenPort != 0,
 	}
 	status.PanelCoveredByEdgeWildcard = settings.PanelDomain != "" && settings.RouteDomain != "" && wildcardDomainCoversHost(settings.RouteDomain, settings.PanelDomain)

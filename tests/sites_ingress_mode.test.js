@@ -60,6 +60,7 @@ test('new-site ingress defaults follow backend host-only capability', () => {
   assert.equal(defaultIngressMode({ host_only_available: false }), 'port');
 	assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: true, panel_tls_enabled: false }), 'port');
 	assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: false, panel_tls_enabled: true }), 'port');
+  assert.equal(defaultIngressMode({ host_only_available: true, domain_prefix_available: true, panel_tls_enabled: false, trusted_proxy_configured: true }), 'host');
   assert.equal(defaultIngressMode(undefined), 'host');
 });
 
@@ -92,6 +93,8 @@ test('dedicated port addresses use the actual listener TLS state and bracket IPv
   sandbox.window.location = new URL('https://panel.example.test/#sites');
   assert.equal(sandbox.siteAccessAddress(site, sandbox.normalizeSiteCapabilities({ panel_tls_enabled: false })), 'http://panel.example.test:8096');
   assert.equal(sandbox.siteAccessAddress(site, sandbox.normalizeSiteCapabilities({ panel_tls_enabled: true })), 'https://panel.example.test:8096');
+
+  assert.equal(sandbox.siteAccessAddress(site, sandbox.normalizeSiteCapabilities({ panel_tls_enabled: false, site_tls_enabled: true })), 'https://panel.example.test:8096');
 
   sandbox.window.location = { protocol: 'https:', hostname: '2001:db8::8', port: '8443', origin: 'https://[2001:db8::8]:8443' };
   assert.equal(sandbox.siteAccessAddress(site, sandbox.normalizeSiteCapabilities({ panel_tls_enabled: false })), 'http://[2001:db8::8]:8096');
